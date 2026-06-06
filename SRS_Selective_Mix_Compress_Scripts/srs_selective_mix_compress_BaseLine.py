@@ -1,0 +1,914 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Run selective mixed compression experiments driven by SRS score MLPs.
+
+The script can:
+  1. Optionally launch the ETTh1 SRS training scripts.
+  2. Load scorer_select MLP weights from SRS checkpoints when available.
+  3. Select top-N-percent segments, segments above a score threshold, or both.
+  4. Reconstruct only the TFB train split with:
+       - all lossless compression
+       - all lossy compression
+       - random mixed selection
+       - SRS-score mixed selection
+  5. Run TFB forecasting models on CSV files whose train split is reconstructed
+     and whose test split remains the original uncompressed data.
+  6. Write TFB-like metric summaries and compression-benchmark-like rows.
+
+Example:
+  python SRS_Selective_Mix_Compress_Scripts/srs_selective_mix_compress.py \
+    --dataset ETTh1.csv \
+    --score-models PatchTST_SRS,Crossformer_SRS,PatchMLP_SRS,xPatch_SRS \
+    --checkpoints PatchTST_SRS=checkpoints/PatchTST_SRS_h96.pth \
+    --top-percent 20 \
+    --predict-models corresponding \
+    --horizons 96
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import io
+import json
+import math
+import os
+import random
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+TFB_ROOT = SCRIPT_DIR.parent
+BENCHMARK_DIR = TFB_ROOT / "Compress_Test_Sripts"
+CONFIG_DIR = TFB_ROOT / "config"
+if str(BENCHMARK_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCHMARK_DIR))
+
+from forecasting_compression_benchmark import (  # noqa: E402
+    codec_dct_keep_ratio,
+    codec_dwt_keep_ratio,
+    codec_fft_keep_ratio,
+    codec_gorilla_values,
+    codec_gzip,
+    codec_lz4,
+    codec_paa,
+    codec_rdp_simplification,
+    codec_sliding_pla,
+    codec_snappy,
+    codec_sz,
+    codec_zfp,
+    reconstruction_metrics,
+)
+
+
+SRS_SCRIPT_BY_MODEL = {
+    "PatchTST_SRS": "PatchTST_SRS.sh",
+    "Crossformer_SRS": "Crossformer_SRS.sh",
+    "PatchMLP_SRS": "PatchMLP_SRS.sh",
+    "xPatch_SRS": "xPatch_SRS.sh",
+}
+
+CORRESPONDING_MODELS = {
+    "PatchTST_SRS": ("PatchTST", "PatchTST_SRS"),
+    "Crossformer_SRS": ("Crossformer", "Crossformer_SRS"),
+    "PatchMLP_SRS": ("PatchMLP", "PatchMLP_SRS"),
+    "xPatch_SRS": ("xPatch", "xPatch_SRS"),
+}
+
+LOSSLESS_CODECS = ("gzip", "lz4", "snappy", "gorilla")
+LOSSY_CODECS = (
+    "dct_trunc",
+    "fft_trunc",
+    "dwt_trunc",
+    "paa",
+    "pla_sliding",
+    "rdp_simplification",
+    "zfp",
+    "sz",
+)
+
+BASE_SCRIPT_BY_MODEL = {
+    "PatchTST": "PatchTST.sh",
+    "Crossformer": "Crossformer.sh",
+    "PatchMLP": "PatchMLP.sh",
+    "xPatch": "xPatch.sh",
+    "PatchTST_SRS": "PatchTST_SRS.sh",
+    "Crossformer_SRS": "Crossformer_SRS.sh",
+    "PatchMLP_SRS": "PatchMLP_SRS.sh",
+    "xPatch_SRS": "xPatch_SRS.sh",
+}
+
+
+@dataclass
+class Segment:
+    column: str
+    start: int
+    end: int
+    score: float
+
+
+@dataclass
+class ScorerMLP:
+    w1: np.ndarray
+    b1: np.ndarray
+    w2: np.ndarray
+    b2: np.ndarray
+    source: str
+
+    @property
+    def patch_len(self) -> int:
+        return int(self.w1.shape[1])
+
+    def score_patch(self, patch: np.ndarray) -> float:
+        x = np.asarray(patch, dtype=np.float32).reshape(1, -1)
+        h = np.maximum(0.0, x @ self.w1.T + self.b1)
+        out = h @ self.w2.T + self.b2
+        return float(np.max(out))
+
+
+def parse_float_list(raw: str) -> List[float]:
+    return [float(x.strip()) for x in raw.split(",") if x.strip()]
+
+
+def parse_str_list(raw: str) -> List[str]:
+    return [x.strip() for x in raw.split(",") if x.strip()]
+
+
+def numeric_columns(df: pd.DataFrame) -> List[str]:
+    return [str(c) for c in df.select_dtypes(include=[np.number]).columns]
+
+
+def newest_report(save_dir: Path, since: float) -> Optional[Path]:
+    reports = [p for p in save_dir.glob("test_report*.csv") if p.stat().st_mtime >= since]
+    if not reports:
+        reports = list(save_dir.glob("test_report*.csv"))
+    return max(reports, key=lambda p: p.stat().st_mtime) if reports else None
+
+
+def load_strategy_args(config_path: str) -> Dict[str, Any]:
+    path = CONFIG_DIR / config_path
+    with path.open("r", encoding="utf-8") as f:
+        config = json.load(f)
+    return dict(config["evaluation_config"]["strategy_args"])
+
+
+def scalar_config_value(config_value: Any, series_name: str) -> Any:
+    if isinstance(config_value, dict):
+        if series_name in config_value:
+            return config_value[series_name]
+        if "__default__" in config_value:
+            return config_value["__default__"]
+        raise ValueError(f"Config value for {series_name} is missing and no __default__ is set.")
+    return config_value
+
+
+def tfb_series_length(df: pd.DataFrame) -> int:
+    if "cols" in df.columns:
+        return int(df["cols"].value_counts().max())
+    return int(len(df))
+
+
+def train_rows_for_tfb_split(df: pd.DataFrame, tv_ratio: float) -> Tuple[pd.DataFrame, int, int]:
+    series_len = tfb_series_length(df)
+    train_len = int(float(tv_ratio) * series_len)
+    if train_len <= 0 or train_len >= series_len:
+        raise ValueError(f"Invalid TFB train/test split: train_len={train_len}, series_len={series_len}")
+
+    if "cols" in df.columns:
+        train_mask = df.groupby("cols").cumcount() < train_len
+        train_df = df.loc[train_mask].copy()
+    else:
+        train_df = df.iloc[:train_len].copy()
+    return train_df, train_len, series_len
+
+
+def merge_reconstructed_train(original_df: pd.DataFrame, train_reconstructed: pd.DataFrame, cols: Sequence[str]) -> pd.DataFrame:
+    merged = original_df.copy()
+    merged.loc[train_reconstructed.index, list(cols)] = train_reconstructed[list(cols)]
+    return merged
+
+
+def load_torch_checkpoint(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        raise ValueError(
+            f"Checkpoint not found: {path}. "
+            "Pass a real trained SRS checkpoint path, or omit --checkpoint to run with the fallback scorer."
+        )
+    import torch
+
+    obj = torch.load(path, map_location="cpu")
+    if isinstance(obj, dict):
+        for key in ("state_dict", "model_state_dict", "model", "net"):
+            if key in obj and isinstance(obj[key], dict):
+                return obj[key]
+        return obj
+    raise TypeError(f"Unsupported checkpoint object type: {type(obj)!r}")
+
+
+def find_scorer_from_state_dict(state: Dict[str, Any]) -> ScorerMLP:
+    arrays: Dict[str, np.ndarray] = {}
+    for key, value in state.items():
+        if "scorer_select" not in key:
+            continue
+        if hasattr(value, "detach"):
+            value = value.detach().cpu().numpy()
+        arrays[key] = np.asarray(value)
+
+    candidates: List[Tuple[str, str, str, str]] = []
+    for key in arrays:
+        if not key.endswith("scorer_select.0.weight"):
+            continue
+        prefix = key[: -len("0.weight")]
+        k_b1 = prefix + "0.bias"
+        k_w2 = prefix + "2.weight"
+        k_b2 = prefix + "2.bias"
+        if k_b1 in arrays and k_w2 in arrays and k_b2 in arrays:
+            candidates.append((key, k_b1, k_w2, k_b2))
+
+    if not candidates:
+        raise ValueError("No scorer_select MLP weights found in checkpoint.")
+
+    # Prefer the first scorer in the checkpoint. PatchMLP_SRS may have several branches;
+    # choosing one keeps the selector deterministic and easy to compare.
+    k_w1, k_b1, k_w2, k_b2 = sorted(candidates)[0]
+    return ScorerMLP(arrays[k_w1], arrays[k_b1], arrays[k_w2], arrays[k_b2], k_w1)
+
+
+def initialized_scorer(patch_len: int, hidden_size: int, patch_num: int, seed: int) -> ScorerMLP:
+    rng = np.random.default_rng(seed)
+    scale1 = 1.0 / math.sqrt(max(1, patch_len))
+    scale2 = 1.0 / math.sqrt(max(1, hidden_size))
+    return ScorerMLP(
+        rng.normal(0.0, scale1, size=(hidden_size, patch_len)).astype(np.float32),
+        np.zeros(hidden_size, dtype=np.float32),
+        rng.normal(0.0, scale2, size=(patch_num, hidden_size)).astype(np.float32),
+        np.zeros(patch_num, dtype=np.float32),
+        "random_initialized_no_checkpoint",
+    )
+
+
+def load_scorer(args: argparse.Namespace, checkpoint: Optional[str], score_model: str) -> ScorerMLP:
+    if checkpoint:
+        scorer = find_scorer_from_state_dict(load_torch_checkpoint(Path(checkpoint)))
+        scorer.source = str(checkpoint) + "::" + scorer.source
+        return scorer
+    seed = args.seed + sorted(SRS_SCRIPT_BY_MODEL).index(score_model)
+    return initialized_scorer(args.segment_len, args.srs_hidden_size, args.srs_patch_num, seed)
+
+
+def make_lossless_codec(name: str, level: int) -> Tuple[Callable[[np.ndarray], bytes], Callable[[bytes], np.ndarray], str]:
+    if name == "gzip":
+        return (*codec_gzip(level), f"level={level}")
+    if name == "lz4":
+        return (*codec_lz4(), "default")
+    if name == "snappy":
+        return (*codec_snappy(), "default")
+    if name == "gorilla":
+        return (*codec_gorilla_values(), "values-only,f64")
+    raise ValueError(f"Unsupported lossless codec: {name}")
+
+
+def lossy_error_bound(payload: np.ndarray, strength: float, error_mode: str) -> float:
+    if error_mode == "absolute":
+        return float(strength)
+    if error_mode == "relative_range":
+        data_range = float(np.nanmax(payload) - np.nanmin(payload)) if len(payload) else 0.0
+        if not np.isfinite(data_range) or data_range <= 0.0:
+            data_range = 1.0
+        return float(strength) * data_range
+    raise ValueError(f"Unsupported lossy error mode: {error_mode}")
+
+
+def make_lossy_codec(
+    name: str,
+    strength: float,
+    payload: np.ndarray,
+    error_mode: str,
+    wavelet: str,
+) -> Tuple[Callable[[np.ndarray], bytes], Callable[[bytes], np.ndarray], str]:
+    if name == "dct_trunc":
+        return (*codec_dct_keep_ratio(strength), f"keep_ratio={strength:g}")
+    if name == "fft_trunc":
+        return (*codec_fft_keep_ratio(strength), f"keep_ratio={strength:g}")
+    if name == "dwt_trunc":
+        return (*codec_dwt_keep_ratio(strength, wavelet), f"keep_ratio={strength:g},wavelet={wavelet}")
+    if name == "paa":
+        block = max(1, int(round(1.0 / max(strength, 1e-12))))
+        return (*codec_paa(block), f"block={block},approx_keep_ratio={strength:g}")
+    if name == "pla_sliding":
+        eps = lossy_error_bound(payload, strength, error_mode)
+        return (*codec_sliding_pla(eps), f"abs_eps={eps:.6g},{error_mode}={strength:g}")
+    if name == "rdp_simplification":
+        eps = lossy_error_bound(payload, strength, error_mode)
+        return (*codec_rdp_simplification(eps), f"abs_eps={eps:.6g},{error_mode}={strength:g}")
+    if name == "zfp":
+        eps = lossy_error_bound(payload, strength, error_mode)
+        return (*codec_zfp(eps), f"tolerance={eps:.6g},{error_mode}={strength:g}")
+    if name == "sz":
+        eps = lossy_error_bound(payload, strength, error_mode)
+        return (*codec_sz(eps), f"abs_error_bound={eps:.6g},{error_mode}={strength:g}")
+    raise ValueError(f"Unsupported lossy codec: {name}")
+
+
+def segment_scores(df: pd.DataFrame, cols: Sequence[str], scorer: ScorerMLP, segment_len: int) -> List[Segment]:
+    segments: List[Segment] = []
+    for col in cols:
+        values = df[col].to_numpy(dtype=np.float64)
+        for start in range(0, len(values), segment_len):
+            end = min(start + segment_len, len(values))
+            patch = np.empty(segment_len, dtype=np.float64)
+            patch[: end - start] = values[start:end]
+            patch[end - start :] = values[end - 1] if end > start else 0.0
+            segments.append(Segment(col, start, end, scorer.score_patch(patch)))
+    return segments
+
+
+def select_segments(
+    segments: Sequence[Segment],
+    top_percent: Optional[float],
+    threshold: Optional[float],
+) -> Dict[Tuple[str, int, int], bool]:
+    if not segments:
+        return {}
+    chosen = np.zeros(len(segments), dtype=bool)
+    scores = np.asarray([s.score for s in segments], dtype=np.float64)
+    if top_percent is not None:
+        k = int(math.ceil(len(segments) * max(0.0, min(100.0, top_percent)) / 100.0))
+        if k > 0:
+            idx = np.argsort(scores)[-k:]
+            chosen[idx] = True
+    if threshold is not None:
+        chosen |= scores >= threshold
+    if top_percent is None and threshold is None:
+        raise ValueError("At least one of --top-percent or --score-threshold must be set.")
+    return {(s.column, s.start, s.end): bool(chosen[i]) for i, s in enumerate(segments)}
+
+
+def randomize_selection(selection: Dict[Tuple[str, int, int], bool], seed: int) -> Dict[Tuple[str, int, int], bool]:
+    keys = list(selection.keys())
+    count = sum(selection.values())
+    rng = random.Random(seed)
+    picked = set(rng.sample(keys, min(count, len(keys))))
+    return {k: k in picked for k in keys}
+
+
+def parse_checkpoint_map(raw: Optional[str]) -> Dict[str, str]:
+    if not raw:
+        return {}
+    mapping: Dict[str, str] = {}
+    for item in parse_str_list(raw):
+        if "=" not in item:
+            raise ValueError("--checkpoints items must use MODEL=/path/to/checkpoint.pth")
+        model, path = item.split("=", 1)
+        model = model.strip()
+        if model not in SRS_SCRIPT_BY_MODEL:
+            raise ValueError(f"Unknown SRS model in --checkpoints: {model}")
+        mapping[model] = path.strip()
+    return mapping
+
+
+def resolve_score_models(args: argparse.Namespace) -> List[str]:
+    if args.score_models:
+        models = parse_str_list(args.score_models)
+    else:
+        models = [args.score_model]
+    unknown = [m for m in models if m not in SRS_SCRIPT_BY_MODEL]
+    if unknown:
+        raise ValueError(f"Unknown SRS score model(s): {unknown}")
+    return models
+
+
+def resolve_predict_models(score_model: str, raw: str) -> List[str]:
+    allowed = set(CORRESPONDING_MODELS[score_model])
+    if raw == "corresponding":
+        return list(CORRESPONDING_MODELS[score_model])
+    models = parse_str_list(raw)
+    mixed = [m for m in models if m not in allowed]
+    if mixed:
+        allowed_text = ",".join(CORRESPONDING_MODELS[score_model])
+        raise ValueError(
+            f"{score_model} scorer cannot be mixed with {mixed}. "
+            f"Allowed prediction models: {allowed_text}"
+        )
+    return models
+
+
+def compress_reconstruct(
+    df: pd.DataFrame,
+    cols: Sequence[str],
+    segments: Sequence[Segment],
+    selection: Dict[Tuple[str, int, int], bool],
+    mode: str,
+    lossless_name: str,
+    lossless_level: int,
+    lossy_name: str,
+    lossy_strength: float,
+    lossy_error_mode: str,
+    lossy_wavelet: str,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    out = df.copy()
+    lossless_enc, lossless_dec, lossless_setting = make_lossless_codec(lossless_name, lossless_level)
+    lossy_settings: List[str] = []
+
+    original_bytes = 0
+    compressed_bytes = 0
+    compress_time = 0.0
+    decompress_time = 0.0
+
+    for col in cols:
+        values = df[col].to_numpy(dtype=np.float64)
+        recon = values.copy()
+        col_segments = [s for s in segments if s.column == col]
+        if mode == "all_lossless":
+            selected = col_segments
+            rest: List[Segment] = []
+        elif mode == "all_lossy":
+            selected = []
+            rest = col_segments
+        else:
+            selected = [s for s in col_segments if selection[(s.column, s.start, s.end)]]
+            rest = [s for s in col_segments if not selection[(s.column, s.start, s.end)]]
+
+        codec_groups: List[
+            Tuple[List[Segment], Callable[[np.ndarray], bytes], Callable[[bytes], np.ndarray], str]
+        ] = []
+        if selected:
+            codec_groups.append((selected, lossless_enc, lossless_dec, lossless_setting))
+        if rest:
+            payload_for_factory = np.concatenate([values[s.start : s.end] for s in rest]).astype(np.float64)
+            lossy_enc, lossy_dec, lossy_setting = make_lossy_codec(
+                lossy_name,
+                lossy_strength,
+                payload_for_factory,
+                lossy_error_mode,
+                lossy_wavelet,
+            )
+            lossy_settings.append(lossy_setting)
+            codec_groups.append((rest, lossy_enc, lossy_dec, lossy_setting))
+
+        for group, enc, dec, _setting in codec_groups:
+            if not group:
+                continue
+            payload = np.concatenate([values[s.start : s.end] for s in group]).astype(np.float64)
+            original_bytes += int(payload.nbytes)
+            t0 = time.perf_counter()
+            blob = enc(payload)
+            t1 = time.perf_counter()
+            decoded = dec(blob).reshape(-1)
+            t2 = time.perf_counter()
+            compressed_bytes += len(blob)
+            compress_time += t1 - t0
+            decompress_time += t2 - t1
+            offset = 0
+            for s in group:
+                n = s.end - s.start
+                recon[s.start : s.end] = decoded[offset : offset + n]
+                offset += n
+        out[col] = recon
+
+    original = df[list(cols)].to_numpy(dtype=np.float64).reshape(-1)
+    recovered = out[list(cols)].to_numpy(dtype=np.float64).reshape(-1)
+    rmse, mae, max_abs_error = reconstruction_metrics(original, recovered)
+    ratio = original_bytes / compressed_bytes if compressed_bytes else None
+    return out, {
+        "algorithm": mode,
+        "lossless_algorithm": lossless_name,
+        "lossless_setting": lossless_setting,
+        "lossy_algorithm": lossy_name,
+        "lossy_setting": ";".join(sorted(set(lossy_settings))) if lossy_settings else "",
+        "lossy_strength": lossy_strength,
+        "lossy_error_mode": lossy_error_mode,
+        "original_bytes": original_bytes,
+        "compressed_bytes": compressed_bytes,
+        "compression_ratio": ratio,
+        "compress_time_s": compress_time,
+        "decompress_time_s": decompress_time,
+        "compress_bw_MB_s": original_bytes / compress_time / 1e6 if compress_time > 0 else None,
+        "decompress_bw_MB_s": original_bytes / decompress_time / 1e6 if decompress_time > 0 else None,
+        "rmse": rmse,
+        "mae": mae,
+        "max_abs_error": max_abs_error,
+        "lossless_segment_count": sum(selection.values()) if mode in ("srs_mix", "random_mix") else (len(segments) if mode == "all_lossless" else 0),
+        "total_segment_count": len(segments),
+    }
+
+
+def read_script_commands(script_path: Path, horizons: Sequence[int]) -> List[List[str]]:
+    commands: List[List[str]] = []
+    wanted = {int(h) for h in horizons}
+    for line in script_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or not line.startswith("python "):
+            continue
+        parts = shlex.split(line)
+        horizon = None
+        if "--strategy-args" in parts:
+            raw = parts[parts.index("--strategy-args") + 1]
+            horizon = int(json.loads(raw).get("horizon"))
+        if horizon is None or horizon in wanted:
+            commands.append(parts)
+    return commands
+
+
+def set_arg(parts: List[str], name: str, value: str) -> List[str]:
+    parts = list(parts)
+    if name in parts:
+        parts[parts.index(name) + 1] = value
+    else:
+        parts.extend([name, value])
+    return parts
+
+
+def run_tfb_commands(
+    model: str,
+    data_name: str,
+    original_data_name: str,
+    save_path: str,
+    horizons: Sequence[int],
+    dry_run: bool,
+) -> List[Dict[str, Any]]:
+    script = TFB_ROOT / "scripts" / "multivariate_forecast" / "ETTh1_script" / BASE_SCRIPT_BY_MODEL[model]
+    rows: List[Dict[str, Any]] = []
+    for cmd in read_script_commands(script, horizons):
+        config_path = cmd[cmd.index("--config-path") + 1] if "--config-path" in cmd else "rolling_forecast_config.json"
+        strategy_args = json.loads(cmd[cmd.index("--strategy-args") + 1]) if "--strategy-args" in cmd else {}
+        config_strategy_args = load_strategy_args(config_path)
+        if "train_ratio_in_tv" in config_strategy_args:
+            strategy_args["train_ratio_in_tv"] = scalar_config_value(
+                config_strategy_args["train_ratio_in_tv"],
+                original_data_name,
+            )
+        cmd = set_arg(cmd, "--data-name-list", data_name)
+        cmd = set_arg(cmd, "--strategy-args", json.dumps(strategy_args, separators=(",", ":")))
+        cmd = set_arg(cmd, "--save-path", save_path)
+        if dry_run:
+            print("DRY-RUN:", " ".join(shlex.quote(x) for x in cmd))
+            continue
+        since = time.time()
+        subprocess.run(cmd, cwd=str(TFB_ROOT), check=True)
+        report = newest_report(TFB_ROOT / "result" / save_path, since)
+        if report:
+            rows.extend(read_tfb_report(report, model, data_name, save_path))
+    return rows
+
+
+def read_tfb_report(path: Path, model: str, data_name: str, save_path: str) -> List[Dict[str, Any]]:
+    df = pd.read_csv(path)
+    model_cols = [c for c in df.columns if c not in ("strategy_args", "metric_name")]
+    rows: List[Dict[str, Any]] = []
+    for _, row in df.iterrows():
+        for col in model_cols:
+            rows.append(
+                {
+                    "data_name": data_name,
+                    "predict_model": model,
+                    "save_path": save_path,
+                    "report_file": str(path),
+                    "strategy_args": row.get("strategy_args"),
+                    "metric_name": row.get("metric_name"),
+                    "metric_value": row.get(col),
+                    "tfb_model_column": col,
+                }
+            )
+    return rows
+
+
+def write_tfb_like_metric_files(rows: Sequence[Dict[str, Any]], out_dir: Path) -> None:
+    for row in rows:
+        metric_dir = out_dir / "tfb_like_metrics" / row["data_name"] / row["predict_model"]
+        
+        metric_dir.mkdir(parents=True, exist_ok=True)
+        path = metric_dir / "metrics.csv"
+        existing = path.exists()
+        with path.open("a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if not existing:
+                writer.writerow(["metric_name", "metric_value", "save_path", "report_file"])
+            writer.writerow([row["metric_name"], row["metric_value"], row["save_path"], row["report_file"]])
+
+
+def strategy_horizon(strategy_args: Any) -> Optional[int]:
+    if not isinstance(strategy_args, str) or not strategy_args:
+        return None
+    try:
+        parsed = json.loads(strategy_args)
+    except json.JSONDecodeError:
+        return None
+    horizon = parsed.get("horizon")
+    return int(horizon) if horizon is not None else None
+
+
+def combine_compression_and_tfb_results(
+    compression_rows: Sequence[Dict[str, Any]],
+    report_rows: Sequence[Dict[str, Any]],
+) -> pd.DataFrame:
+    compression_df = pd.DataFrame(compression_rows)
+    if compression_df.empty:
+        return compression_df
+    if not report_rows:
+        return compression_df
+
+    report_df = pd.DataFrame(report_rows).copy()
+    report_df["horizon"] = report_df["strategy_args"].map(strategy_horizon)
+    report_df["tfb_metric_name"] = "tfb_" + report_df["metric_name"].astype(str)
+
+    index_cols = [
+        "data_name",
+        "predict_model",
+        "horizon",
+        "save_path",
+        "report_file",
+        "strategy_args",
+        "tfb_model_column",
+    ]
+    tfb_wide = (
+        report_df.pivot_table(
+            index=index_cols,
+            columns="tfb_metric_name",
+            values="metric_value",
+            aggfunc="first",
+        )
+        .reset_index()
+        .rename(columns={"data_name": "generated_dataset"})
+    )
+    tfb_wide.columns.name = None
+
+    return compression_df.merge(tfb_wide, on="generated_dataset", how="left")
+
+
+def write_combined_results_csv(compression_csv: Path, report_csv: Path, combined_csv: Path) -> None:
+    compression_df = pd.read_csv(compression_csv)
+    report_df = pd.read_csv(report_csv)
+    combined = combine_compression_and_tfb_results(
+        compression_df.to_dict("records"),
+        report_df.to_dict("records"),
+    )
+    combined.to_csv(combined_csv, index=False)
+
+
+def result_tag(args: argparse.Namespace) -> str:
+    return (
+        f"{args.generated_prefix}_{Path(args.dataset).stem}_paired"
+        f"_{args.lossless_codec}_{args.lossy_codec}_s{args.lossy_strength}"
+        f"_p{args.top_percent}_t{args.score_threshold}"
+    ).replace(".", "p")
+
+
+def maybe_train_srs(args: argparse.Namespace) -> None:
+    if not args.train_srs:
+        return
+    for model in parse_str_list(args.train_srs_models):
+        script = TFB_ROOT / "scripts" / "multivariate_forecast" / "ETTh1_script" / SRS_SCRIPT_BY_MODEL[model]
+        for cmd in read_script_commands(script, args.horizons):
+            if args.dry_run:
+                print("DRY-RUN:", " ".join(shlex.quote(x) for x in cmd))
+            else:
+                subprocess.run(cmd, cwd=str(TFB_ROOT), check=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="SRS selective mixed compression experiment runner.")
+    parser.add_argument("--dataset", default="ETTh1.csv", help="CSV name under TFB-master/dataset/forecasting.")
+    parser.add_argument("--output-dir", default=str(SCRIPT_DIR / "result"), help="Directory for summaries.")
+    parser.add_argument("--generated-prefix", default="srs_mix", help="Prefix for generated forecasting CSVs.")
+    parser.add_argument("--score-model", default="PatchTST_SRS", choices=sorted(SRS_SCRIPT_BY_MODEL), help="Single SRS scorer owner; kept for backward compatibility.")
+    parser.add_argument("--score-models", default=None, help="Comma-separated SRS scorer owners. Each scorer is only paired with its corresponding model family.")
+    parser.add_argument("--checkpoint", default=None, help="Single checkpoint for --score-model.")
+    parser.add_argument("--checkpoints", default=None, help="Comma-separated MODEL=/path/to/checkpoint.pth entries for --score-models.")
+    parser.add_argument("--top-percent", type=float, default=None, help="Select top N percent by score.")
+    parser.add_argument("--score-threshold", type=float, default=None, help="Select segments with score >= X.")
+    parser.add_argument("--segment-len", type=int, default=16, help="Segment length; checkpoint scorer input width overrides this.")
+    parser.add_argument("--srs-hidden-size", type=int, default=64, help="Fallback scorer hidden size without checkpoint.")
+    parser.add_argument("--srs-patch-num", type=int, default=64, help="Fallback scorer output size without checkpoint.")
+    parser.add_argument("--lossless-codec", default="gzip", choices=LOSSLESS_CODECS, help="Lossless codec used for selected/high-score segments.")
+    parser.add_argument("--lossless-gzip-level", type=int, default=6, help="gzip level, only used when --lossless-codec gzip.")
+    parser.add_argument("--lossy-codec", default="dct_trunc", choices=LOSSY_CODECS, help="Lossy codec used for unselected/low-score segments.")
+    parser.add_argument("--lossy-strength", type=float, default=0.05, help="Compression degree: keep ratio for dct/fft/dwt/paa; error bound for pla/rdp/zfp/sz.")
+    parser.add_argument("--lossy-error-mode", default="absolute", choices=["absolute", "relative_range"], help="How to interpret --lossy-strength for pla/rdp/zfp/sz.")
+    parser.add_argument("--lossy-wavelet", default="db4", help="Wavelet name for --lossy-codec dwt_trunc.")
+    parser.add_argument("--predict-models", default="corresponding", help="'corresponding' or comma-separated models from the same family as the active scorer.")
+    parser.add_argument("--horizons", default="96", help="Comma-separated horizons to run from the ETTh1 scripts.")
+    parser.add_argument("--train-srs", action="store_true", help="Run SRS training scripts before compression.")
+    parser.add_argument("--train-srs-models", default="PatchTST_SRS,Crossformer_SRS,PatchMLP_SRS,xPatch_SRS")
+    parser.add_argument("--seed", type=int, default=2021)
+    parser.add_argument("--dry-run", action="store_true", help="Print TFB commands without running them.")
+    parser.add_argument("--combine-only", action="store_true", help="Only merge an existing compression-results CSV and TFB long-report CSV.")
+    parser.add_argument("--compression-results-csv", default=None, help="Existing compression-results CSV for --combine-only.")
+    parser.add_argument("--tfb-report-csv", default=None, help="Existing TFB long-report CSV for --combine-only.")
+    parser.add_argument("--combined-output-csv", default=None, help="Output CSV path for combined compression and TFB results.")
+    args = parser.parse_args()
+
+    args.horizons = [int(x) for x in parse_str_list(args.horizons)]
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    tag_for_outputs = result_tag(args)
+    if args.combine_only:
+        compression_csv = Path(args.compression_results_csv) if args.compression_results_csv else out_dir / f"{tag_for_outputs}_compression_results.csv"
+        report_csv = Path(args.tfb_report_csv) if args.tfb_report_csv else out_dir / f"{tag_for_outputs}_tfb_report_long.csv"
+        combined_csv = Path(args.combined_output_csv) if args.combined_output_csv else out_dir / f"{tag_for_outputs}_combined_results.csv"
+        write_combined_results_csv(compression_csv, report_csv, combined_csv)
+        print(f"Saved combined results: {combined_csv}")
+        return 0
+
+    score_models = resolve_score_models(args)
+    checkpoint_map = parse_checkpoint_map(args.checkpoints)
+    if args.checkpoint:
+        if args.score_models and len(score_models) != 1:
+            raise ValueError("--checkpoint can only be used with one score model. Use --checkpoints for multiple models.")
+        checkpoint_map[score_models[0]] = args.checkpoint
+
+    maybe_train_srs(args)
+
+    data_path = TFB_ROOT / "dataset" / "forecasting" / args.dataset
+    df = pd.read_csv(data_path)
+    cols = numeric_columns(df)
+    base_strategy_args = load_strategy_args("rolling_forecast_config.json")
+    tv_ratio = scalar_config_value(base_strategy_args["tv_ratio"], args.dataset)
+    train_df, tfb_train_len, tfb_series_len = train_rows_for_tfb_split(df, tv_ratio)
+
+    compression_rows: List[Dict[str, Any]] = []
+    report_rows: List[Dict[str, Any]] = []
+    generated_names: List[str] = []
+
+    for score_model in score_models:
+        predict_models = resolve_predict_models(score_model, args.predict_models)
+        scorer = load_scorer(args, checkpoint_map.get(score_model), score_model)
+        segment_len = scorer.patch_len
+        segments = segment_scores(train_df, cols, scorer, segment_len)
+        srs_selection = select_segments(segments, args.top_percent, args.score_threshold)
+        random_selection = randomize_selection(srs_selection, args.seed)
+
+        tag = (
+            f"{args.generated_prefix}_{Path(args.dataset).stem}_{score_model}"
+            f"_{args.lossless_codec}_{args.lossy_codec}_s{args.lossy_strength}"
+            f"_p{args.top_percent}_t{args.score_threshold}"
+        ).replace(".", "p")
+        variants = [
+            ("all_lossless", {}),
+            ("all_lossy", {}),
+            ("random_mix", random_selection),
+            ("srs_mix", srs_selection),
+        ]
+
+        for variant, selection in variants:
+            train_reconstructed, metrics = compress_reconstruct(
+                train_df,
+                cols,
+                segments,
+                selection,
+                variant,
+                args.lossless_codec,
+                args.lossless_gzip_level,
+                args.lossy_codec,
+                args.lossy_strength,
+                args.lossy_error_mode,
+                args.lossy_wavelet,
+            )
+            reconstructed = merge_reconstructed_train(df, train_reconstructed, cols)
+            generated_name = f"{tag}_{variant}.csv"
+            generated_path = TFB_ROOT / "dataset" / "forecasting" / generated_name
+            reconstructed.to_csv(generated_path, index=False)
+            generated_names.append(generated_name)
+            metrics.update(
+                {
+                    "dataset": args.dataset,
+                    "generated_dataset": generated_name,
+                    "score_model": score_model,
+                    "corresponding_predict_models": ",".join(predict_models),
+                    "scorer_source": scorer.source,
+                    "top_percent": args.top_percent,
+                    "score_threshold": args.score_threshold,
+                    "segment_len": segment_len,
+                    "tfb_tv_ratio": tv_ratio,
+                    "tfb_train_len": tfb_train_len,
+                    "tfb_series_len": tfb_series_len,
+                    "compression_scope": "tfb_train_split_only",
+                    "forecast_metric_actual_source": "original_uncompressed_test_split",
+                    "lossless_codec": args.lossless_codec,
+                    "lossy_codec": args.lossy_codec,
+                    "status": "ok",
+                    "family": "selective_mix" if "mix" in variant else variant,
+                }
+            )
+            compression_rows.append(metrics)
+
+            for model in predict_models:
+                save_path = f"SelectiveMix/{Path(generated_name).stem}/{model}"
+                report_rows.extend(
+                    run_tfb_commands(
+                        model,
+                        generated_name,
+                        args.dataset,
+                        save_path,
+                        args.horizons,
+                        args.dry_run,
+                    )
+                )
+
+    compression_csv = out_dir / f"{tag_for_outputs}_compression_results.csv"
+    pd.DataFrame(compression_rows).to_csv(compression_csv, index=False)
+
+    report_csv = out_dir / f"{tag_for_outputs}_tfb_report_long.csv"
+    pd.DataFrame(report_rows).to_csv(report_csv, index=False)
+    write_tfb_like_metric_files(report_rows, out_dir)
+
+    combined_csv = out_dir / f"{tag_for_outputs}_combined_results.csv"
+    combine_compression_and_tfb_results(compression_rows, report_rows).to_csv(combined_csv, index=False)
+
+    manifest = {
+        "dataset": args.dataset,
+        "score_models": score_models,
+        "generated_datasets": generated_names,
+        "compression_results": str(compression_csv),
+        "tfb_report_long": str(report_csv),
+        "combined_results": str(combined_csv),
+        "checkpoints": checkpoint_map,
+        "model_pairing": CORRESPONDING_MODELS,
+        "compression_scope": "tfb_train_split_only",
+        "forecast_metric_actual_source": "original_uncompressed_test_split",
+        "tfb_tv_ratio": tv_ratio,
+        "tfb_train_len": tfb_train_len,
+        "tfb_series_len": tfb_series_len,
+        "lossless_codec": args.lossless_codec,
+        "lossless_gzip_level": args.lossless_gzip_level,
+        "lossy_codec": args.lossy_codec,
+        "lossy_strength": args.lossy_strength,
+        "lossy_error_mode": args.lossy_error_mode,
+        "lossy_wavelet": args.lossy_wavelet,
+    }
+    manifest_path = out_dir / f"{tag_for_outputs}_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    print(f"Saved compression results: {compression_csv}")
+    print(f"Saved TFB report summary: {report_csv}")
+    print(f"Saved combined results: {combined_csv}")
+    print(f"Saved manifest: {manifest_path}")
+    if any(row["scorer_source"] == "random_initialized_no_checkpoint" for row in compression_rows):
+        print("WARNING: no checkpoint was provided; SRS scores came from a random initialized scorer.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+'''
+
+python SRS_Selective_Mix_Compress_Scripts/srs_selective_mix_compress.py \
+  --dataset ETTh1.csv \
+  --score-models PatchTST_SRS,Crossformer_SRS,PatchMLP_SRS,xPatch_SRS \
+  --checkpoints PatchTST_SRS=/temp/PatchTST_SRS_checkpoint.pth,Crossformer_SRS=/temp/Crossformer_SRS_checkpoint.pth \
+  --top-percent 20 \
+  --lossless-codec gzip \
+  --lossless-gzip-level 6 \
+  --lossy-codec dct_trunc \
+  --lossy-strength 0.05 \
+  --lossy-error-mode absolute \
+  --predict-models corresponding \
+  --horizons 96
+
+  --------------
+python SRS_Selective_Mix_Compress_Scripts/srs_selective_mix_compress.py \
+  --dataset ETTh1.csv \
+  --score-model PatchTST_SRS \
+  --checkpoint /path/to/PatchTST_SRS_checkpoint.pth \
+  --top-percent 20 \
+  --predict-models PatchTST \
+  --lossless-codec gzip \
+  --lossless-gzip-level 6 \
+  --lossy-codec dct_trunc \
+  --lossy-strength 0.05 \
+  --horizons 96 \
+  --output-dir SRS_Selective_Mix_Compress_Scripts/result
+
+  --------------
+python SRS_Selective_Mix_Compress_Scripts/srs_selective_mix_compress.py \
+  --dataset ETTh1.csv \
+  --score-model PatchTST_SRS \
+  --checkpoint /temp/PatchTST_SRS_checkpoint.pth \
+  --top-percent 20 \
+  --predict-models PatchTST \
+  --lossless-codec gzip \
+  --lossless-gzip-level 6 \
+  --lossy-codec dct_trunc \
+  --lossy-strength 0.05 \
+  --horizons 96 \
+  --output-dir SRS_Selective_Mix_Compress_Scripts/result
+
+'''
